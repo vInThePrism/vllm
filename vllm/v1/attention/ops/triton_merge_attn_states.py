@@ -94,7 +94,9 @@ def merge_attn_states_kernel(
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
-    token_idx = tl.program_id(0)
+    # Widen before multiplying by the strides: token_idx * num_heads * head_stride
+    # overflows int32 once an output or partial tensor has 2**31 elements.
+    token_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1)
     num_heads = tl.num_programs(1)
 

@@ -111,6 +111,60 @@ def test_merge_attn_states_both_empty(merge_fn, output_dtype) -> None:
     assert not output.isnan().any()
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs a CUDA or ROCm device"
+)
+@torch.inference_mode()
+def test_merge_attn_states_triton_int64_token_offset() -> None:
+    # With one head of size 128, token 2**24 starts at element 2**31, past int32.
+    num_tokens, num_heads, head_size = 2**24 + 2, 1, 128
+    dtype = torch.bfloat16
+    needed = 3 * num_tokens * num_heads * head_size * dtype.itemsize + 2**30
+    if torch.accelerator.get_memory_info()[0] < needed:
+        pytest.skip(f"needs {needed / 2**30:.0f} GiB of free device memory")
+    torch.manual_seed(0)
+    shape = (num_tokens, num_heads, head_size)
+    prefix_output = torch.randn((1, num_heads, head_size), dtype=dtype, device=DEVICE)
+    prefix_output = prefix_output.expand(shape).contiguous()
+    suffix_output = torch.randn((1, num_heads, head_size), dtype=dtype, device=DEVICE)
+    suffix_output = suffix_output.expand(shape).contiguous()
+    tail = slice(num_tokens - 2, num_tokens)
+    prefix_output[tail] = torch.randn(
+        (2, num_heads, head_size), dtype=dtype, device=DEVICE
+    )
+    suffix_output[tail] = torch.randn(
+        (2, num_heads, head_size), dtype=dtype, device=DEVICE
+    )
+    prefix_lse = torch.randn(
+        (num_heads, num_tokens), dtype=torch.float32, device=DEVICE
+    )
+    suffix_lse = torch.randn(
+        (num_heads, num_tokens), dtype=torch.float32, device=DEVICE
+    )
+    output = torch.empty(shape, dtype=dtype, device=DEVICE)
+    output_lse = torch.empty(
+        (num_heads, num_tokens), dtype=torch.float32, device=DEVICE
+    )
+
+    merge_attn_states_triton(
+        output, prefix_output, prefix_lse, suffix_output, suffix_lse, output_lse
+    )
+    torch.accelerator.synchronize()
+
+    # A full reference would not fit next to the inputs: check the last tokens only.
+    rows = [0, num_tokens - 2, num_tokens - 1]
+    p_lse, s_lse = prefix_lse[:, rows], suffix_lse[:, rows]
+    max_lse = torch.maximum(p_lse, s_lse)
+    p_se, s_se = torch.exp(p_lse - max_lse), torch.exp(s_lse - max_lse)
+    out_se = p_se + s_se
+    expected = (
+        prefix_output[rows].float() * (p_se / out_se).T[:, :, None]
+        + suffix_output[rows].float() * (s_se / out_se).T[:, :, None]
+    )
+    torch.testing.assert_close(output[rows].float(), expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(output_lse[:, rows], torch.log(out_se) + max_lse)
+
+
 def generate_markdown_table():
     global all_case_info
     table_header = (
