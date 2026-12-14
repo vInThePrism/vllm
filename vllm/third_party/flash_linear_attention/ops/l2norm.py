@@ -41,7 +41,7 @@ def l2norm_fwd_kernel1(
     BD: tl.constexpr,
     eps,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     x += i_t * D
     y += i_t * D
     # Compute mean and variance
@@ -93,7 +93,7 @@ def l2norm_fwd_kernel(
 def l2norm_fwd_kernel2(
     X, Y, eps, M, N: tl.constexpr, BD: tl.constexpr, MBLOCK: tl.constexpr
 ):
-    xoffset = tl.program_id(0) * MBLOCK
+    xoffset = tl.program_id(0).to(tl.int64) * MBLOCK
     row_idx = xoffset + tl.arange(0, MBLOCK)[:, None]
     xmask = row_idx < M
     rindex = tl.arange(0, BD)[None, :]

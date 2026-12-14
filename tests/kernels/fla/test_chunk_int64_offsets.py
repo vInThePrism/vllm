@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FLA chunk kernels on batches whose offsets do not fit in int32."""
+"""FLA kernels on inputs whose offsets do not fit in int32."""
 
 import pytest
 import torch
@@ -9,6 +9,7 @@ from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
     chunk_gated_delta_rule_fwd_h,
 )
+from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
 
 pytestmark = pytest.mark.skipif(
@@ -114,3 +115,22 @@ def test_solve_tril_int64_offsets():
             output_dtype=torch.bfloat16,
         )
         torch.testing.assert_close(Ai[:, start:end], ref, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_l2norm_fwd_int64_row_offset():
+    """Row 2^24 of a 128-wide input starts at element 2^31."""
+    T, D = 2**24 + 32, 128
+    _skip_if_low_memory(2 * T * D * 2)
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(0)
+    x = torch.randn(1, D, device=device, generator=gen, dtype=torch.bfloat16)
+    x = x.expand(T, D).contiguous()
+    x[-32:] = torch.randn(32, D, device=device, generator=gen, dtype=torch.bfloat16)
+
+    y = l2norm_fwd(x)
+
+    rows = x[-33:].float()
+    ref = rows * torch.rsqrt(rows.square().sum(-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(y[-33:], ref.to(y.dtype))
