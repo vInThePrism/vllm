@@ -588,7 +588,9 @@ def _reduce_partitions(
     HEAD_SIZE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    n = tl.program_id(0)
+    # int64: n * (NUM_KV_HEADS * NUM_PARTS * QG * HEAD_SIZE) passes INT32_MAX
+    # for N > 4096 tokens at Hk=8, P=64, QG=8, D=128.
+    n = tl.program_id(0).to(tl.int64)
     hq = tl.program_id(1)
     kv_h = hq // QG
     qg = hq % QG
