@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import pytest
 import torch
+from torch import nn
 
-from vllm.model_executor.models.minicpmv import MiniCPMV2_6
+from vllm.model_executor.layers.resampler import get_2d_sincos_pos_embed
+from vllm.model_executor.models.minicpmv import MiniCPMV2_6, Resampler2_5
 from vllm.model_executor.models.minicpmv4_6 import (
     MiniCPMV4_6ForConditionalGeneration,
     _expand_flags,
@@ -189,3 +191,45 @@ class TestPerItemMergerFlags:
 
         # The common case still makes a single encoder call.
         assert calls == ["16x"]
+
+
+def make_resampler(embed_dim: int, max_size: tuple[int, int]) -> Resampler2_5:
+    # Only the position cache: skip the projections and attention.
+    resampler = object.__new__(Resampler2_5)
+    nn.Module.__init__(resampler)
+    resampler.embed_dim = embed_dim
+    resampler.max_size = max_size
+    resampler._set_2d_pos_cache(max_size)
+    return resampler
+
+
+@pytest.mark.parametrize("size", [(1, 1), (5, 7), (70, 70), (3, 140)])
+def test_resampler_pos_embed_matches_2d_table(size: tuple[int, int]):
+    h, w = size
+    resampler = make_resampler(64, size)
+    expected = torch.from_numpy(get_2d_sincos_pos_embed(64, size, version=(2, 5)))
+
+    pos_embed = resampler._get_2d_pos_embed(
+        torch.arange(h)[:, None], torch.arange(w)[None, :]
+    )
+
+    assert torch.equal(pos_embed, expected.float())
+
+
+def test_resampler_pos_cache_grows_per_axis():
+    """A wide grid then a tall one grows each axis on its own instead of
+    building a max_h x max_w x embed_dim table (vllm#75036)."""
+    resampler = make_resampler(64, (70, 70))
+    resampler._adjust_pos_cache(torch.tensor([[2, 672]]), device="cpu")
+    resampler._adjust_pos_cache(torch.tensor([[1448, 1]]), device="cpu")
+
+    assert resampler.max_size == (1448, 672)
+    assert resampler.pos_embed_h.shape == (1448, 32)
+    assert resampler.pos_embed_w.shape == (672, 32)
+    h_idx = torch.tensor([0, 1, 1447, 700])
+    w_idx = torch.tensor([0, 671, 3, 500])
+    expected = get_2d_sincos_pos_embed(64, (1448, 672), version=(2, 5))
+    assert torch.equal(
+        resampler._get_2d_pos_embed(h_idx, w_idx),
+        torch.from_numpy(expected[h_idx.numpy(), w_idx.numpy()]).float(),
+    )

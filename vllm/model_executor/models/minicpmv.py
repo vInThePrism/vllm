@@ -53,7 +53,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.resampler import (
     BaseResampler,
     Resampler2,
-    get_2d_sincos_pos_embed,
+    get_1d_sincos_pos_embed_from_grid,
 )
 from vllm.model_executor.models.llama import LlamaForCausalLM
 from vllm.model_executor.models.minicpm import MiniCPMForCausalLM
@@ -201,11 +201,25 @@ class Resampler2_5(BaseResampler):
     def _set_2d_pos_cache(
         self, max_size: tuple[int, int], device: torch.types.Device = "cpu"
     ) -> None:
-        pos_embed_arr = get_2d_sincos_pos_embed(
-            self.embed_dim, max_size, version=(2, 5)
-        )
-        pos_embed = torch.from_numpy(pos_embed_arr).float().to(device)
-        self.register_buffer("pos_embed", pos_embed, persistent=False)
+        # The 2D sin/cos embedding of patch (h, w) is the 1D embedding of w
+        # in the first half of the channels and that of h in the second half
+        # (get_2d_sincos_pos_embed, version (2, 5)). Cache one table per axis,
+        # so a wide image followed by a tall one costs (H + W) * D / 2 floats
+        # instead of a grow-only H * W * D table.
+        half = self.embed_dim // 2
+        for name, size in (("pos_embed_h", max_size[0]), ("pos_embed_w", max_size[1])):
+            grid = np.arange(size, dtype=np.float32)[None]  # (1, size)
+            table = get_1d_sincos_pos_embed_from_grid(half, grid, version=(2, 5))
+            self.register_buffer(
+                name, torch.from_numpy(table[0]).float().to(device), persistent=False
+            )
+
+    def _get_2d_pos_embed(
+        self, h_idx: torch.Tensor, w_idx: torch.Tensor
+    ) -> torch.Tensor:
+        """The 2D position embedding of patches (h_idx, w_idx), (..., D)."""
+        h_idx, w_idx = torch.broadcast_tensors(h_idx, w_idx)
+        return torch.cat((self.pos_embed_w[w_idx], self.pos_embed_h[h_idx]), dim=-1)
 
     def _adjust_pos_cache(
         self, tgt_sizes: torch.Tensor, device: torch.types.Device
@@ -248,12 +262,12 @@ class Resampler2_5(BaseResampler):
         h_idx = seq_idx // tgt_w
         w_idx = seq_idx % tgt_w
 
-        h_idx = torch.clamp(h_idx, max=self.pos_embed.shape[0] - 1)
-        w_idx = torch.clamp(w_idx, max=self.pos_embed.shape[1] - 1)
+        h_idx = torch.clamp(h_idx, max=self.pos_embed_h.shape[0] - 1)
+        w_idx = torch.clamp(w_idx, max=self.pos_embed_w.shape[0] - 1)
 
         key_padding_mask = seq_idx >= patch_len.unsqueeze(1)
 
-        pos_embed = self.pos_embed[h_idx, w_idx].to(dtype)
+        pos_embed = self._get_2d_pos_embed(h_idx, w_idx).to(dtype)
         pos_embed = torch.where(
             key_padding_mask.unsqueeze(-1), torch.zeros_like(pos_embed), pos_embed
         ).permute(1, 0, 2)  # BLD => L * B * D
@@ -412,8 +426,10 @@ class Resampler4_5(Resampler2_5):
                         self.temporal_pos_embed[temporal_ids_flatten[i]].to(dtype)
                     )  # D
 
+            h_idx = torch.arange(tgt_h, device=self.pos_embed_h.device)
+            w_idx = torch.arange(tgt_w, device=self.pos_embed_w.device)
             pos_embed_2d.append(
-                self.pos_embed[:tgt_h, :tgt_w, :]
+                self._get_2d_pos_embed(h_idx[:, None], w_idx[None, :])
                 .reshape((tgt_h * tgt_w, -1))
                 .to(device=device, dtype=dtype)
             )  # patches * D
