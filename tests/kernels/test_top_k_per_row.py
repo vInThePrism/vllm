@@ -270,6 +270,56 @@ def validate_topk_against_reference(
     ), f"{kernel_name} results don't match torch.topk"
 
 
+@pytest.mark.parametrize("variant", ["prefill", "decode"])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@torch.inference_mode()
+def test_top_k_per_row_rejects_too_small_indices(variant: str) -> None:
+    """The kernels write numRows * topK entries from indices.data_ptr(), so an
+    indices tensor that is too small or not contiguous must be rejected
+    instead of being written past its end."""
+    rows, top_k, vocab_size, pad = 8, 8, 4096, 4096
+    logits = torch.randn(2 * rows, vocab_size, device="cuda")
+    lengths = torch.full((2 * rows,), 100, dtype=torch.int32, device="cuda")
+    starts = torch.zeros_like(lengths)
+
+    def run(indices: torch.Tensor, num_rows: int, k: int) -> None:
+        if variant == "prefill":
+            torch.ops._C.top_k_per_row_prefill(
+                logits, starts, lengths, indices, num_rows, vocab_size, 1, k
+            )
+        else:
+            torch.ops._C.top_k_per_row_decode(
+                logits, 1, lengths, indices, num_rows, vocab_size, 1, k
+            )
+
+    # [rows, top_k] indices inside a ring of zeros that must stay untouched.
+    ring = torch.zeros(rows * top_k + 2 * pad, dtype=torch.int32, device="cuda")
+    indices = ring[pad : pad + rows * top_k].view(rows, top_k)
+    with pytest.raises(RuntimeError, match="elements"):
+        run(indices, 2 * rows, top_k)
+    with pytest.raises(RuntimeError, match="elements"):
+        run(indices, rows, 2 * top_k)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        run(
+            torch.empty(rows, 2 * top_k, dtype=torch.int32, device="cuda")[:, :top_k],
+            rows,
+            top_k,
+        )
+    with pytest.raises(RuntimeError, match="int32"):
+        run(torch.empty(rows, top_k, dtype=torch.int64, device="cuda"), rows, top_k)
+    torch.accelerator.synchronize()
+    assert not ring.any()
+
+    # A matching tensor still works.
+    run(indices, rows, top_k)
+    torch.accelerator.synchronize()
+    assert not ring[:pad].any() and not ring[pad + rows * top_k :].any()
+    expected = logits[:rows, :100].topk(top_k, dim=-1).indices.sort(-1).values
+    assert torch.equal(indices.sort(-1).values.long(), expected)
+
+
 @pytest.mark.parametrize("num_rows", NUM_ROWS)
 @pytest.mark.parametrize("top_k", TOP_K_VALUES)
 @pytest.mark.parametrize("clean_logits", [True, False])

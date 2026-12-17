@@ -827,6 +827,24 @@ static void launchGfx950TopK512(const torch::stable::Tensor& logits,
 }
 #endif
 
+// The kernels write row r of the result to indices[r * topK, (r + 1) * topK),
+// so indices must be contiguous and hold at least numRows * topK entries.
+static void checkTopKIndices(const char* op,
+                             const torch::stable::Tensor& logits,
+                             const torch::stable::Tensor& indices,
+                             int64_t numRows, int64_t topK) {
+  STD_TORCH_CHECK(numRows >= 0, op, ": numRows must be >= 0, got ", numRows);
+  STD_TORCH_CHECK(indices.scalar_type() == torch::headeronly::ScalarType::Int,
+                  op, ": indices must be int32");
+  STD_TORCH_CHECK(indices.is_cuda() &&
+                      indices.get_device_index() == logits.get_device_index(),
+                  op, ": indices must be on the same GPU as logits");
+  STD_TORCH_CHECK(indices.is_contiguous(), op, ": indices must be contiguous");
+  STD_TORCH_CHECK(indices.numel() >= numRows * topK, op, ": indices has ",
+                  indices.numel(), " elements, but numRows * topK = ", numRows,
+                  " * ", topK, " are written");
+}
+
 void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
                           const torch::stable::Tensor& seqLens,
                           torch::stable::Tensor& indices, int64_t numRows,
@@ -834,6 +852,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
   STD_TORCH_CHECK(topK > 0 && topK <= 8192,
                   "top_k_per_row_decode: topK must be in [1, 8192], got ",
                   topK);
+  checkTopKIndices("top_k_per_row_decode", logits, indices, numRows, topK);
   constexpr int kSortingAlgorithmThreshold = 12288;
   constexpr int kSplitWorkThreshold = 200 * 1000;
   constexpr int kNumThreadsPerBlock = 512;
@@ -1022,6 +1041,7 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
                            const torch::stable::Tensor& rowEnds,
                            torch::stable::Tensor& indices, int64_t numRows,
                            int64_t stride0, int64_t stride1, int64_t topK) {
+  checkTopKIndices("top_k_per_row_prefill", logits, indices, numRows, topK);
   constexpr int kSortingAlgorithmThreshold = 12288;
   constexpr int kNumThreadsPerBlock = 512;
   const torch::stable::accelerator::DeviceGuard device_guard(
